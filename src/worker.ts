@@ -51,9 +51,6 @@ const VALID_PROVIDERS = new Set([
   "soccerway",
   "sofascore",
   "flashscore",
-  "opta",
-  "opta_numeric",
-  "optacore",
   "premier_league",
   "11v11",
   "espn",
@@ -150,43 +147,17 @@ export default {
       });
     }
 
-    // POST /contribute — anonymous file upload to R2 (no auth required)
+    // POST /contribute — retired on frozen v0 (WIT-4605 / Option B).
     if (method === "POST" && path === "/contribute") {
-      if (!env.CONTRIBUTIONS) {
-        return json({ error: "Contributions not configured" }, 503);
-      }
-      const contentLength = parseInt(request.headers.get("content-length") || "0", 10);
-      if (contentLength > 10 * 1024 * 1024) {
-        return json({ error: "File too large (max 10MB)" }, 413);
-      }
-
-      try {
-        const formData = await request.formData();
-        const file = formData.get("file") as unknown;
-        if (!isUploadedFile(file)) {
-          return json({ error: "No file provided" }, 400);
-        }
-
-        const ts = new Date().toISOString().replace(/[:.]/g, "-");
-        const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100);
-        const key = `${ts}_${safeName}`;
-
-        await env.CONTRIBUTIONS.put(key, file.stream(), {
-          httpMetadata: { contentType: file.type || "application/octet-stream" },
-          customMetadata: {
-            originalName: file.name,
-            size: String(file.size),
-            uploadedAt: new Date().toISOString(),
-            ip: request.headers.get("cf-connecting-ip") || "unknown",
-          },
-        });
-
-        console.log(JSON.stringify({ method, path, file: safeName, size: file.size, status: 200, ms: Date.now() - start }));
-        return json({ ok: true, message: "Thanks! We'll review your data." });
-      } catch (e) {
-        console.log(JSON.stringify({ method, path, status: 500, error: String(e), ms: Date.now() - start }));
-        return json({ error: "Upload failed" }, 500);
-      }
+      console.log(JSON.stringify({ method, path, status: 410, ms: Date.now() - start }));
+      return new Response(
+        JSON.stringify({
+          error: "gone",
+          message: "v0 file contributions are retired. Submit corrections at https://reep.football/submit",
+          migration: MIGRATION_URL,
+        }),
+        { status: 410, headers: { ...JSON_HEADERS, "Cache-Control": "no-store" } },
+      );
     }
 
     // ---------- Auth: three paths, tried in order ----------
@@ -207,33 +178,27 @@ export default {
     const isRapidApi = await safeCompare(proxySecret || "", env.RAPIDAPI_PROXY_SECRET);
     const isBypass = env.BYPASS_KEY ? await safeCompare(bypassKey || "", env.BYPASS_KEY) : false;
 
-    // Unkey path: only consulted if the caller presented a Bearer token and the env is configured.
-    // `unkeyResult` carries the rate-limit / credits state back to the outer handler so we can
-    // surface X-Reep-* headers on the success response.
-    let unkeyResult: UnkeyVerifyOk | null = null;
-    let unkeyError: UnkeyVerifyFail | null = null;
-    if (!isRapidApi && !isBypass && bearerKey && env.UNKEY_ROOT_KEY) {
-      const cost = await computeCost(request, path, method);
-      const result = await verifyUnkey(bearerKey, cost, env.UNKEY_ROOT_KEY);
-      if (result.ok) {
-        unkeyResult = result;
-      } else {
-        unkeyError = result;
-      }
+    // Unkey v1 Bearer tokens belong to the maintained Reep v1 API on reep.football/api/v1,
+    // not the frozen April 2026 v0 worker (Option B lockdown).
+    if (!isRapidApi && !isBypass && bearerKey) {
+      console.log(JSON.stringify({ method, path, status: 410, ms: Date.now() - start }));
+      return new Response(
+        JSON.stringify({
+          error: "v0_retired_for_v1_keys",
+          message: "Use Reep v1 at https://reep.football/api/v1 with your Bearer API key.",
+          migration: MIGRATION_URL,
+        }),
+        { status: 410, headers: { ...JSON_HEADERS, "Cache-Control": "no-store" } },
+      );
     }
 
-    const authed = isRapidApi || isBypass || unkeyResult !== null;
+    const authed = isRapidApi || isBypass;
     if (!authed) {
       console.log(JSON.stringify({ method, path, params, status: 401, ms: Date.now() - start }));
-      // If the caller presented a Bearer token that failed verification, return Unkey's mapped error.
-      // Otherwise return a generic 401 pointing at the signup page.
-      if (unkeyError) {
-        return json(unkeyError.body, unkeyError.status);
-      }
       return json(
         {
           error: "unauthorized",
-          message: "Get a free API key at https://reep.football/signup or subscribe at https://reep.football/pricing",
+          message: "Get a free API key at https://reep.football/get-started",
         },
         401,
       );
@@ -273,33 +238,7 @@ export default {
       response = json({ error: "Not found" }, 404);
     }
 
-    // Surface Unkey credit + rate-limit state on responses when the caller authed via Bearer token.
-    // X-Reep-Credits-Remaining : post-deduction credit balance on the key
-    // X-Reep-Plan              : plan tier from key meta (free / plus / pro) — set by createKey in the webhook
-    if (unkeyResult && response.ok) {
-      const headers = new Headers(response.headers);
-      // credits comes back as a bare integer on verifyKey (not nested)
-      const creditsRaw = unkeyResult.data.credits;
-      const remaining = typeof creditsRaw === "number" ? creditsRaw : creditsRaw?.remaining;
-      if (typeof remaining === "number") {
-        headers.set("X-Reep-Credits-Remaining", String(remaining));
-      }
-      const plan = unkeyResult.data.meta && typeof unkeyResult.data.meta.plan === "string"
-        ? unkeyResult.data.meta.plan
-        : undefined;
-      if (plan) headers.set("X-Reep-Plan", plan);
-      // Forward the first rate-limit bucket's state (most keys will only have one configured)
-      const firstRl = unkeyResult.data.ratelimits?.[0];
-      if (firstRl) {
-        if (typeof firstRl.remaining === "number") {
-          headers.set("X-Reep-Ratelimit-Remaining", String(firstRl.remaining));
-        }
-        if (typeof firstRl.reset === "number") {
-          headers.set("X-Reep-Ratelimit-Reset", String(firstRl.reset));
-        }
-      }
-      response = new Response(response.body, { status: response.status, headers });
-    }
+    // Unkey Bearer fallback is disabled on frozen v0 above (410 Gone -> reep.football/api/v1).
 
     // Freeze disclosure on EVERY response. A caller reading only headers, or only
     // the JSON body, still learns the data is an April snapshot rather than a live
@@ -596,7 +535,18 @@ function isUploadedFile(value: unknown): value is File {
   );
 }
 
-// Fetch all provider IDs for an entity by reep_id.
+const WITHHELD_PROVIDERS = new Set([
+  "opta",
+  "opta_numeric",
+  "optacore",
+  "opta_core",
+  "opta_uuid",
+  "fpl",
+  "fmdb_pro",
+  "datascout",
+]);
+
+// Fetch all non-withheld provider IDs for an entity by reep_id.
 async function fetchAllIds(db: D1Database, reepId: string): Promise<Record<string, string>> {
   const [providerResult, customResult] = await Promise.all([
     db.prepare("SELECT provider, external_id FROM provider_ids WHERE reep_id = ?").bind(reepId).all(),
@@ -604,10 +554,14 @@ async function fetchAllIds(db: D1Database, reepId: string): Promise<Record<strin
   ]);
 
   const ids: Record<string, string> = {};
-  for (const r of providerResult.results) ids[r.provider as string] = r.external_id as string;
+  for (const r of providerResult.results) {
+    const p = r.provider as string;
+    if (!WITHHELD_PROVIDERS.has(p)) ids[p] = r.external_id as string;
+  }
   // Custom IDs fill gaps, don't overwrite provider_ids (Wikidata-sourced)
   for (const r of customResult.results) {
-    if (!(r.provider as string in ids)) ids[r.provider as string] = r.external_id as string;
+    const p = r.provider as string;
+    if (!WITHHELD_PROVIDERS.has(p) && !(p in ids)) ids[p] = r.external_id as string;
   }
 
   return ids;
@@ -707,7 +661,7 @@ async function handleSearch(
   // the trigger split.
   let query = `
     SELECT e.reep_id, e.type, e.name_en, e.aliases_en,
-           e.date_of_birth, e.nationality, e.position, e.position_detail,
+           NULL AS date_of_birth, e.nationality, e.position, e.position_detail,
            m.match_date, m.kickoff_utc, m.home_team_reep_id, m.away_team_reep_id,
            m.home_score, m.away_score, m.venue, m.referee, m.attendance,
            m.round_label, m.season_reep_id, m.season_label,
@@ -832,7 +786,7 @@ async function handleResolve(
   return json({ results: [resolved.entity], count: 1 });
 }
 
-const ENTITY_COLS = "e.reep_id, e.type, e.name_en, e.aliases_en, e.full_name, e.date_of_birth, e.nationality, e.position, e.position_detail, e.current_team_reep_id, e.height_cm, e.country, e.founded, e.stadium, e.source, e.competition_reep_id";
+const ENTITY_COLS = "e.reep_id, e.type, e.name_en, e.aliases_en, e.full_name, NULL AS date_of_birth, e.nationality, e.position, e.position_detail, e.current_team_reep_id, e.height_cm, e.country, e.founded, e.stadium, e.source, e.competition_reep_id";
 const MATCH_COLS = "m.match_date, m.kickoff_utc, m.home_team_reep_id, m.away_team_reep_id, m.home_score, m.away_score, m.venue, m.referee, m.attendance, m.round_label, m.season_reep_id, m.season_label";
 
 // Helper: look up entity by reep_id, attach provider IDs and qid convenience
@@ -961,6 +915,7 @@ async function resolveEntity(
   id: string,
   type?: string,
 ): Promise<ResolveResult> {
+  if (WITHHELD_PROVIDERS.has(provider)) return { kind: "not_found" };
   const candidateRows = await db
     .prepare(`
       SELECT reep_id, type FROM (
@@ -1141,10 +1096,18 @@ async function handleStats(db: D1Database): Promise<Response> {
   ]);
 
   const byProvider: Record<string, number> = {};
-  for (const r of providerCounts.results) byProvider[r.provider as string] = r.count as number;
+  for (const r of providerCounts.results) {
+    const p = r.provider as string;
+    if (!WITHHELD_PROVIDERS.has(p)) byProvider[p] = r.count as number;
+  }
+  let visibleCustomTotal = 0;
   for (const r of customCounts.results) {
     const p = r.provider as string;
-    byProvider[p] = (byProvider[p] ?? 0) + (r.count as number);
+    const c = r.count as number;
+    if (!WITHHELD_PROVIDERS.has(p)) {
+      byProvider[p] = (byProvider[p] ?? 0) + c;
+      visibleCustomTotal += c;
+    }
   }
 
   return json({
@@ -1153,7 +1116,7 @@ async function handleStats(db: D1Database): Promise<Response> {
     by_provider: Object.fromEntries(
       Object.entries(byProvider).sort(([, a], [, b]) => b - a),
     ),
-    custom_ids_count: customTotal?.total ?? 0,
+    custom_ids_count: visibleCustomTotal,
   });
 }
 
